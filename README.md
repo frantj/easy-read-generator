@@ -5,7 +5,7 @@
 
 A web tool that converts complex text into Easy Read format using AI. Easy Read uses short sentences, simple words, and images to make information accessible to people with learning disabilities and others who find standard text difficult.
 
-Styled after [Easy Read Online](https://www.easy-read-online.co.uk/). Built with Node.js + Express + vanilla JS.
+Inspired by [Easy Read Online](https://www.easy-read-online.co.uk/). Built with Node.js + Express + vanilla JS.
 
 **Try it live:** [easyreadgenerator.com](https://easyreadgenerator.com/)
 
