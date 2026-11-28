@@ -255,7 +255,7 @@ Illustrations from:
 
 The Claude skill bundles the same illustrations under the same licenses; see [skill/easy-read/LICENSE.md](skill/easy-read/LICENSE.md).
 
-Design inspired by [Easy Read Online](https://www.easy-read-online.co.uk/).
+Inspired by [Easy Read Online](https://www.easy-read-online.co.uk/).
 
 Easy Read format guidance from the [CHANGE guide](https://www.changepeople.org/) "How To Make Information Accessible."
 
