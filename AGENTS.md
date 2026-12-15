@@ -23,7 +23,6 @@ The results page shows each sentence with an image on the left and the text on t
 ## OpenAI
 
 - Model: `OPENAI_MODEL`, default `gpt-6-luna`, using Chat Completions with `reasoning_effort: 'none'`.
-- GPT-4.x models reject `reasoning_effort`. `callOpenAI()` leaves it out for them, so setting `OPENAI_MODEL=gpt-4o-mini` still works as a rollback.
 - If you change the reasoning effort to anything other than `none`, remove `temperature`.
 - Responses are parsed with `extractJson()` and checked with `validateEasyReadResponse()`. Malformed JSON triggers one retry.
 
