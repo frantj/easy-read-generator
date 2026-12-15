@@ -208,6 +208,12 @@ app.get('/api/document/:id', (req, res) => {
 const MAX_CHARS = 30000;
 const MIN_CHARS = 1;
 
+// Each OpenAI call has a capped output, so long work is split across several calls
+const MAX_OUTPUT_TOKENS = 4000;
+const CHUNK_CHARS = 6000; // longer texts are converted in parts
+const MIN_SPLIT_CHARS = 500; // stop splitting a part that is still cut off below this
+const IMAGE_BATCH_SIZE = 200; // sentences per image selection call
+
 function validateInput(body) {
   if (!body || typeof body.text !== 'string') {
     return 'Body must be JSON with a string field "text".';
@@ -217,6 +223,34 @@ function validateInput(body) {
     return `Text must be between ${MIN_CHARS} and ${MAX_CHARS} characters.`;
   }
   return null;
+}
+
+// Split text into parts of maxChars or less. Prefers paragraph breaks, then line
+// breaks, sentence ends and spaces. Joining the parts gives back the original text.
+function splitText(text, maxChars) {
+  const parts = [];
+  let rest = text;
+  while (rest.length > maxChars) {
+    const head = rest.slice(0, maxChars);
+    let cut = 0;
+    for (const pattern of [/\n[ \t\r]*\n\s*/g, /\n\s*/g, /[.!?]\s+/g, /\s+/g]) {
+      for (const match of head.matchAll(pattern)) {
+        cut = match.index + match[0].length;
+      }
+      // Ignore breaks near the start, which would leave a tiny part
+      if (cut >= maxChars / 3) break;
+      cut = 0;
+    }
+    if (!cut) {
+      cut = maxChars;
+      // Do not cut an emoji or other surrogate pair in half
+      if (/[\uD800-\uDBFF]/.test(rest[cut - 1])) cut--;
+    }
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  parts.push(rest);
+  return parts.filter(part => part.trim());
 }
 
 function buildMessages(userText) {
@@ -255,6 +289,23 @@ OUTPUT FORMAT — respond with ONLY valid JSON, no commentary:
   return [
     { role: 'system', content: system },
     { role: 'user', content: user }
+  ];
+}
+
+// For texts converted in parts: one title and summary for the whole document
+function buildOverviewMessages(parts) {
+  const system = `You write the title and summary for an Easy Read document. Use simple, everyday words, short sentences and active voice. Do not use contractions. Write numbers as figures. Only use facts from the parts you are given. Do not count or total things yourself.
+
+OUTPUT FORMAT — respond with ONLY valid JSON, no commentary:
+{
+  "title": "Short Easy Read title for the document (max 8 words)",
+  "summary": "2-4 sentence plain-language summary of the whole document. Max 80 words."
+}`;
+  const list = parts.map((p, i) => `Part ${i + 1}: ${p.title}\n${p.summary}`).join('\n\n');
+
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: `These are the parts of one document, in order:\n\n${list}` }
   ];
 }
 
@@ -333,7 +384,8 @@ function validateEasyReadResponse(parsed) {
   return true;
 }
 
-async function callOpenAI(messages) {
+// Returns { content, truncated }. truncated means the output hit MAX_OUTPUT_TOKENS.
+async function callOpenAI(messages, label) {
   const controller = new AbortController();
   const timeoutMs = 45_000; // 45 seconds for structured output
   const to = setTimeout(() => controller.abort(), timeoutMs);
@@ -350,7 +402,7 @@ async function callOpenAI(messages) {
         // GPT-4.x models reject reasoning_effort; keep it off so OPENAI_MODEL can roll back
         ...(!OPENAI_MODEL.startsWith('gpt-4') && { reasoning_effort: 'none' }),
         temperature: 0.3,
-        max_completion_tokens: 4000,
+        max_completion_tokens: MAX_OUTPUT_TOKENS,
         messages
       }),
       signal: controller.signal,
@@ -369,8 +421,108 @@ async function callOpenAI(messages) {
     throw err;
   }
   const data = await resp.json();
-  const content = data?.choices?.[0]?.message?.content;
-  return typeof content === 'string' ? content : '';
+  const choice = data?.choices?.[0];
+  const content = choice?.message?.content;
+  const truncated = choice?.finish_reason === 'length';
+  // Counts only: never log document text or AI output
+  if (NODE_ENV !== 'production') {
+    console.log(`[OpenAI] ${label}: finish_reason=${choice?.finish_reason} prompt_tokens=${data?.usage?.prompt_tokens} completion_tokens=${data?.usage?.completion_tokens}`);
+    if (truncated) console.warn(`[OpenAI] ${label}: output truncated at ${MAX_OUTPUT_TOKENS} tokens`);
+  }
+  return { content: typeof content === 'string' ? content : '', truncated };
+}
+
+// Convert one part of the text. Returns a list of Easy Read results, in order:
+// usually one, or more if the output was cut off and the part had to be split.
+async function convertPart(text) {
+  const messages = buildMessages(text);
+  let result = await callOpenAI(messages, 'convert');
+  let parsed = result.truncated ? null : extractJson(result.content);
+
+  if (!result.truncated && !validateEasyReadResponse(parsed)) {
+    if (NODE_ENV !== 'production') console.warn('[OpenAI] convert: malformed JSON, retrying');
+    result = await callOpenAI([
+      ...messages,
+      { role: 'assistant', content: result.content },
+      { role: 'user', content: 'That was not valid JSON matching the required schema. Please try again. Output ONLY the JSON object, nothing else.' }
+    ], 'convert retry');
+    parsed = result.truncated ? null : extractJson(result.content);
+  }
+
+  if (result.truncated) {
+    if (text.length < MIN_SPLIT_CHARS) {
+      const err = new Error('Output truncated');
+      err.code = 'ETRUNCATED';
+      throw err;
+    }
+    return convertParts(splitText(text, Math.ceil(text.length / 2)));
+  }
+
+  if (!validateEasyReadResponse(parsed)) {
+    const err = new Error('Malformed AI response');
+    err.code = 'EMALFORMED';
+    throw err;
+  }
+  return [parsed];
+}
+
+async function convertParts(parts) {
+  return (await Promise.all(parts.map(convertPart))).flat();
+}
+
+async function convertText(text) {
+  const results = await convertParts(splitText(text, CHUNK_CHARS));
+  if (results.length === 1) return results[0];
+
+  let { title, summary } = results[0];
+  try {
+    const overview = extractJson((await callOpenAI(buildOverviewMessages(results), 'overview')).content);
+    if (overview && typeof overview.title === 'string' && overview.title.trim()) title = overview.title;
+    if (overview && typeof overview.summary === 'string' && overview.summary.trim()) summary = overview.summary;
+  } catch (err) {
+    // Keep the first part's title and summary rather than lose the document
+    if (NODE_ENV !== 'production') console.warn('Overview failed:', err.message);
+  }
+
+  // A section split across two parts comes back with its heading twice: join it up
+  const sections = [];
+  results.forEach(result => {
+    result.sections.forEach((section, i) => {
+      const previous = sections[sections.length - 1];
+      const sameHeading = previous &&
+        previous.heading.trim().toLowerCase() === section.heading.trim().toLowerCase();
+      if (i === 0 && sameHeading) {
+        previous.sentences.push(...section.sentences);
+      } else {
+        sections.push(section);
+      }
+    });
+  });
+  return { title, summary, sections };
+}
+
+// Add an imageKeyword to each sentence. If a batch fails, its sentences are left
+// without one and client-side findImage() handles them.
+async function selectImages(doc) {
+  const imageMap = loadImageMap();
+  const sentences = doc.sections.flatMap(section => section.sentences);
+  const batches = [];
+  for (let i = 0; i < sentences.length; i += IMAGE_BATCH_SIZE) {
+    batches.push(sentences.slice(i, i + IMAGE_BATCH_SIZE));
+  }
+
+  await Promise.all(batches.map(async batch => {
+    try {
+      const messages = buildImageSelectionMessages(doc.title, batch.map(s => s.text), imageMap);
+      const keywords = extractJson((await callOpenAI(messages, 'images')).content);
+      if (!keywords) return;
+      batch.forEach((s, i) => {
+        s.imageKeyword = keywords[String(i + 1)] || '';
+      });
+    } catch (err) {
+      if (NODE_ENV !== 'production') console.warn('Image selection failed:', err.message);
+    }
+  }));
 }
 
 const transformLimiter = rateLimit({
@@ -392,62 +544,18 @@ app.post('/api/transform', transformLimiter, async (req, res) => {
   }
 
   try {
-    // Call 1: Generate Easy Read text
-    const messages = buildMessages(text);
-    const first = await callOpenAI(messages);
-    let parsed = extractJson(first);
-
-    if (!validateEasyReadResponse(parsed)) {
-      const retryMessages = [
-        ...messages,
-        { role: 'assistant', content: first },
-        { role: 'user', content: 'That was not valid JSON matching the required schema. Please try again. Output ONLY the JSON object, nothing else.' }
-      ];
-      const second = await callOpenAI(retryMessages);
-      parsed = extractJson(second);
-    }
-
-    if (!validateEasyReadResponse(parsed)) {
-      return res.status(500).json({ error: 'The AI response was malformed. Please try again.' });
-    }
-
-    // Call 2: Select images with document context
-    try {
-      const imageMap = loadImageMap();
-      const allSentences = [];
-      parsed.sections.forEach(section => {
-        section.sentences.forEach(s => {
-          allSentences.push(s.text);
-        });
-      });
-
-      const imageMessages = buildImageSelectionMessages(parsed.title, allSentences, imageMap);
-      const imageResponse = await callOpenAI(imageMessages);
-      const imageKeywords = extractJson(imageResponse);
-
-      // Merge keywords back into the response
-      if (imageKeywords && typeof imageKeywords === 'object') {
-        let sentenceIndex = 0;
-        parsed.sections.forEach(section => {
-          section.sentences.forEach(s => {
-            sentenceIndex++;
-            const keyword = imageKeywords[String(sentenceIndex)];
-            s.imageKeyword = keyword || '';
-          });
-        });
-      }
-    } catch (imageErr) {
-      // Fallback: if image selection fails, continue without keywords
-      // Client-side findImage() will handle it
-      if (NODE_ENV !== 'production') {
-        console.warn('Image selection failed:', imageErr && imageErr.message ? imageErr.message : imageErr);
-      }
-    }
-
-    return res.status(200).json(parsed);
+    const doc = await convertText(text);
+    await selectImages(doc);
+    return res.status(200).json(doc);
   } catch (err) {
     if (NODE_ENV !== 'production') {
       console.error('Transform error:', err && err.message ? err.message : err);
+    }
+    if (err && err.code === 'ETRUNCATED') {
+      return res.status(413).json({ error: 'Your text is too long to convert. Please split it into shorter parts and try again.' });
+    }
+    if (err && err.code === 'EMALFORMED') {
+      return res.status(500).json({ error: 'The AI response was malformed. Please try again.' });
     }
     if (err && err.code === 'ETIMEDOUT') {
       return res.status(500).json({ error: 'The request took too long. Please try again.' });

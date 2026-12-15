@@ -79,6 +79,7 @@ skill/
 1. User pastes text and clicks "Generate Easy Read"
 2. **Pass 1:** Server sends text to GPT-6 Luna → returns structured Easy Read JSON (title, summary, sections with short sentences)
 3. **Pass 2:** Server sends all sentences + the image catalog to GPT-6 Luna → returns best image keyword per sentence
+   - **Long texts** (over 6,000 characters) are split at paragraph breaks, converted in parallel and joined, with one extra call for the overall title and summary. If a part's output is cut off at the token limit, the server splits it again. Images are picked in batches of 200 sentences.
 4. Client renders the Easy Read layout with matched images
 5. User can copy, download, print, or share via link
 

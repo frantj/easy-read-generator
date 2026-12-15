@@ -4,7 +4,7 @@ Instructions for AI coding agents working on Easy Read Generator. See `README.md
 
 ## What the app does
 
-Users paste text (1–30,000 characters). The server makes two OpenAI calls:
+Users paste text (1–30,000 characters). The server makes two OpenAI calls (more for long texts, which are converted in parts):
 
 1. `buildMessages()` turns the text into Easy Read JSON: `title`, `summary`, `sections[].heading`, `sections[].sentences[].text`.
 2. `buildImageSelectionMessages()` picks an image keyword for each sentence from `data/image-map.json`.
@@ -25,6 +25,7 @@ The results page shows each sentence with an image on the left and the text on t
 - Model: `OPENAI_MODEL`, default `gpt-6-luna`, using Chat Completions with `reasoning_effort: 'none'`.
 - If you change the reasoning effort to anything other than `none`, remove `temperature`.
 - Responses are parsed with `extractJson()` and checked with `validateEasyReadResponse()`. Malformed JSON triggers one retry.
+- Output is capped at `MAX_OUTPUT_TOKENS` per call. `splitText()` breaks texts over `CHUNK_CHARS` into parts, and `convertPart()` splits a part again if `finish_reason` is `length`. Never send cut-off output to the JSON retry.
 
 ## Easy Read rules
 
